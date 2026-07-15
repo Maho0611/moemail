@@ -122,10 +122,6 @@ async function deleteExpiredEmailsForDomain(env: Env, domainName: string, now: n
 }
 
 async function deprovisionDomainDns(env: Env, domain: DomainRow, recordIds: string[]) {
-  if (recordIds.length === 0) {
-    throw new Error(`No DNS record IDs stored for ${domain.name}`)
-  }
-
   if (!env.DNS_WORKER_URL || !env.DNS_WORKER_SECRET) {
     throw new Error("DNS Worker is not configured")
   }
@@ -183,7 +179,7 @@ async function cleanupAutoDomains(env: Env, now: number) {
       WHERE cleanup_policy = 'auto'
         AND cleanup_after IS NOT NULL
         AND cleanup_after <= ?
-        AND status IN ('active', 'cleanup_failed', 'cleanup_pending')
+        AND status IN ('provisioning', 'active', 'cleanup_failed', 'cleanup_pending')
       ORDER BY cleanup_after ASC
       LIMIT ?
     `)

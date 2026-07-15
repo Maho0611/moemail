@@ -379,13 +379,14 @@ async function handleDeprovision(body: any, apiToken: string): Promise<Response>
   const normalizedZoneId = zoneId.trim()
 
   const results = await deleteDnsRecords(normalizedZoneId, apiToken, recordIds)
-  const directSuccess = results.every((r) => r.success)
+  const directSuccess = recordIds.length > 0 && results.every((r) => r.success)
 
   if (!directSuccess && typeof domain === "string" && domain.trim()) {
     try {
       const fallbackRecordIds = await findProvisionedEmailDnsRecordIds(normalizedZoneId, apiToken, domain)
       const fallbackResults = await deleteDnsRecords(normalizedZoneId, apiToken, fallbackRecordIds)
-      const fallbackSuccess = fallbackRecordIds.length > 0 && fallbackResults.every((r) => r.success)
+      // No matching records is also a successful idempotent cleanup.
+      const fallbackSuccess = fallbackResults.every((r) => r.success)
 
       return Response.json({
         success: fallbackSuccess,
