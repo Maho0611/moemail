@@ -5,13 +5,32 @@ import { and, eq, gt, sql } from 'drizzle-orm'
 import PostalMime from 'postal-mime'
 import { WEBHOOK_CONFIG } from '../app/config/webhook'
 import { EmailMessage } from '../app/lib/webhook'
+import { describeError } from './logging'
 
 const handleEmail = async (message: ForwardableEmailMessage, env: Env) => {
   const db = drizzle(env.DB, { schema: { messages, emails, webhooks } })
 
-  const parsedMessage = await PostalMime.parse(message.raw)
+  let parsedMessage: Awaited<ReturnType<typeof PostalMime.parse>>
+  try {
+    parsedMessage = await PostalMime.parse(message.raw)
+  } catch (error) {
+    console.error("Failed to parse inbound email", {
+      from: message.from,
+      to: message.to,
+      error: describeError(error),
+    })
+    throw error
+  }
 
-  console.log("parsedMessage:", parsedMessage)
+  console.log("Inbound email parsed", {
+    from: message.from,
+    to: message.to,
+    hasSubject: Boolean(parsedMessage.subject),
+    subjectLength: parsedMessage.subject?.length ?? 0,
+    hasText: Boolean(parsedMessage.text),
+    hasHtml: Boolean(parsedMessage.html),
+    attachmentCount: parsedMessage.attachments?.length ?? 0,
+  })
 
   try {
     const targetEmail = await db.query.emails.findFirst({
@@ -22,7 +41,10 @@ const handleEmail = async (message: ForwardableEmailMessage, env: Env) => {
     })
 
     if (!targetEmail) {
-      console.error(`Email not found: ${message.to}`)
+      console.error("Inbound email target not found or expired", {
+        from: message.from,
+        to: message.to,
+      })
       return
     }
 
@@ -41,7 +63,7 @@ const handleEmail = async (message: ForwardableEmailMessage, env: Env) => {
 
     if (webhook?.enabled) {
       try {
-        await fetch(webhook.url, {
+        const webhookResponse = await fetch(webhook.url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -58,14 +80,35 @@ const handleEmail = async (message: ForwardableEmailMessage, env: Env) => {
             toAddress: targetEmail.address
           } as EmailMessage)
         })
+
+        if (!webhookResponse.ok) {
+          console.error("Webhook returned a non-success response", {
+            emailId: targetEmail.id,
+            messageId: savedMessage.id,
+            status: webhookResponse.status,
+            statusText: webhookResponse.statusText,
+          })
+        }
       } catch (error) {
-        console.error('Failed to send webhook:', error)
+        console.error('Failed to send webhook', {
+          emailId: targetEmail.id,
+          messageId: savedMessage.id,
+          error: describeError(error),
+        })
       }
     }
 
-    console.log(`Email processed: ${parsedMessage.subject}`)
+    console.log("Email processed", {
+      emailId: targetEmail.id,
+      messageId: savedMessage.id,
+      to: targetEmail.address,
+    })
   } catch (error) {
-    console.error('Failed to process email:', error)
+    console.error('Failed to process email', {
+      from: message.from,
+      to: message.to,
+      error: describeError(error),
+    })
   }
 }
 
