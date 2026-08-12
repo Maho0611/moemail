@@ -33,7 +33,7 @@ const CLEANUP_CONFIG = {
   DOMAIN_BATCH_SIZE: 20,
 } as const
 
-const AUTO_DOMAIN_CLEANUP_GRACE_MS = 30 * 60 * 1000
+const AUTO_DOMAIN_CLEANUP_GRACE_MS = 5 * 60 * 1000
 const PERMANENT_EXPIRY_YEAR = 9999
 
 interface ActiveEmailSummary {

@@ -16,6 +16,9 @@ interface Env {
 }
 
 const CF_API_BASE = "https://api.cloudflare.com/client/v4"
+const CF_API_TIMEOUT_MS = 8_000
+const CF_API_RETRY_DELAYS_MS = [250]
+const ZONE_SETUP_CACHE_TTL_MS = 10 * 60 * 1000
 
 const CF_EMAIL_MX_SERVERS = [
   { content: "route1.mx.cloudflare.net", priority: 86 },
@@ -37,6 +40,13 @@ interface CloudflareApiResponse<T = unknown> {
   result: T
 }
 
+class CloudflareApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+    this.name = "CloudflareApiError"
+  }
+}
+
 interface DnsDeleteResult {
   id: string
   success: boolean
@@ -49,6 +59,23 @@ interface DnsRecord {
   name: string
   content: string
 }
+
+interface DnsBatchResult {
+  deletes?: DnsRecord[]
+  posts?: DnsRecord[]
+}
+
+interface EmailRoutingSetupResult {
+  emailRoutingEnabled: boolean
+  catchAllSet: boolean
+  enableError?: string
+  catchAllError?: string
+}
+
+const zoneSetupCache = new Map<string, {
+  expiresAt: number
+  promise: Promise<EmailRoutingSetupResult>
+}>()
 
 type SubdomainValidationResult =
   | { success: true; value: string; fullDomain: string }
@@ -122,30 +149,49 @@ function validateSubdomainPrefix(value: unknown, rootDomain: string): SubdomainV
 async function cfFetch<T>(
   path: string,
   apiToken: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  retryable = false
 ): Promise<CloudflareApiResponse<T>> {
   const url = `${CF_API_BASE}${path}`
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${apiToken}`,
-      "Content-Type": "application/json",
-      ...options.headers,
-    },
-  })
+  const maxAttempts = retryable ? CF_API_RETRY_DELAYS_MS.length + 1 : 1
+  let lastError: unknown
 
-  const contentType = response.headers.get("content-type") || ""
-  if (!contentType.includes("application/json")) {
-    const text = await response.text().catch(() => "(unreadable)")
-    throw new Error(`CF API non-JSON (${response.status}): ${text.substring(0, 200)}`)
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(CF_API_TIMEOUT_MS),
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+          ...options.headers,
+        },
+      })
+
+      const contentType = response.headers.get("content-type") || ""
+      if (!contentType.includes("application/json")) {
+        const text = await response.text().catch(() => "(unreadable)")
+        throw new CloudflareApiError(
+          `CF API non-JSON (${response.status}): ${text.substring(0, 200)}`,
+          response.status
+        )
+      }
+
+      const data = (await response.json()) as CloudflareApiResponse<T>
+      if (!data.success) {
+        const errorMsg = data.errors?.map((e) => e.message).join(", ") || "Unknown error"
+        throw new CloudflareApiError(`CF API error (${response.status}): ${errorMsg}`, response.status)
+      }
+      return data
+    } catch (error) {
+      lastError = error
+      if (attempt >= maxAttempts - 1) break
+      if (error instanceof CloudflareApiError && error.status !== 429 && error.status < 500) break
+      await new Promise((resolve) => setTimeout(resolve, CF_API_RETRY_DELAYS_MS[attempt]))
+    }
   }
 
-  const data = (await response.json()) as CloudflareApiResponse<T>
-  if (!data.success) {
-    const errorMsg = data.errors?.map((e) => e.message).join(", ") || "Unknown error"
-    throw new Error(`CF API error: ${errorMsg}`)
-  }
-  return data
+  throw lastError instanceof Error ? lastError : new Error(String(lastError))
 }
 
 // ---- Email Routing Helpers ----
@@ -162,7 +208,8 @@ async function enableEmailRouting(
     await cfFetch(
       `/zones/${zoneId}/email/routing/enable`,
       apiToken,
-      { method: "POST", body: JSON.stringify({}) }
+      { method: "POST", body: JSON.stringify({}) },
+      true
     )
     return { success: true }
   } catch (error) {
@@ -204,7 +251,8 @@ async function setCatchAllToWorker(
             },
           ],
         }),
-      }
+      },
+      true
     )
     return { success: true }
   } catch (error) {
@@ -212,22 +260,118 @@ async function setCatchAllToWorker(
   }
 }
 
+async function ensureEmailRouting(
+  zoneId: string,
+  apiToken: string,
+  emailWorkerName?: string
+): Promise<EmailRoutingSetupResult> {
+  const cacheKey = `${zoneId}:${emailWorkerName || ""}`
+  const cached = zoneSetupCache.get(cacheKey)
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.promise
+  }
+
+  const promise = (async () => {
+    const enableResult = await enableEmailRouting(zoneId, apiToken)
+    if (!enableResult.success) {
+      return {
+        emailRoutingEnabled: false,
+        catchAllSet: false,
+        enableError: enableResult.error,
+      }
+    }
+
+    if (!emailWorkerName) {
+      return { emailRoutingEnabled: true, catchAllSet: false }
+    }
+
+    const catchAllResult = await setCatchAllToWorker(zoneId, apiToken, emailWorkerName)
+    return {
+      emailRoutingEnabled: true,
+      catchAllSet: catchAllResult.success,
+      ...(catchAllResult.success ? {} : { catchAllError: catchAllResult.error }),
+    }
+  })()
+
+  zoneSetupCache.set(cacheKey, {
+    expiresAt: Date.now() + ZONE_SETUP_CACHE_TTL_MS,
+    promise,
+  })
+
+  const result = await promise
+  if (!result.emailRoutingEnabled || (emailWorkerName && !result.catchAllSet)) {
+    zoneSetupCache.delete(cacheKey)
+  }
+  return result
+}
+
+async function createEmailMxRecords(
+  zoneId: string,
+  apiToken: string,
+  domain: string
+): Promise<string[]> {
+  const data = await cfFetch<DnsBatchResult>(
+    `/zones/${zoneId}/dns_records/batch`,
+    apiToken,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        posts: CF_EMAIL_MX_SERVERS.map((mx) => ({
+          type: "MX",
+          name: domain,
+          content: mx.content,
+          priority: mx.priority,
+          ttl: 3600,
+        })),
+      }),
+    }
+  )
+
+  const recordIds = (data.result.posts || [])
+    .map((record) => record.id)
+    .filter(Boolean)
+  if (recordIds.length !== CF_EMAIL_MX_SERVERS.length) {
+    throw new Error(`CF API returned ${recordIds.length} of ${CF_EMAIL_MX_SERVERS.length} MX records`)
+  }
+  return recordIds
+}
+
 async function deleteDnsRecords(
   zoneId: string,
   apiToken: string,
   recordIds: string[]
 ): Promise<DnsDeleteResult[]> {
-  const results: DnsDeleteResult[] = []
   const uniqueRecordIds = Array.from(new Set(recordIds.filter(Boolean)))
+  if (uniqueRecordIds.length === 0) return []
 
-  for (const recordId of uniqueRecordIds) {
+  try {
+    await cfFetch<DnsBatchResult>(
+      `/zones/${zoneId}/dns_records/batch`,
+      apiToken,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          deletes: uniqueRecordIds.map((id) => ({ id })),
+        }),
+      }
+    )
+    return uniqueRecordIds.map((id) => ({ id, success: true }))
+  } catch (batchError) {
+    console.warn("DNS batch delete failed, falling back to individual deletes", {
+      zoneId,
+      recordCount: uniqueRecordIds.length,
+      error: describeError(batchError),
+    })
+  }
+
+  return Promise.all(uniqueRecordIds.map(async (recordId): Promise<DnsDeleteResult> => {
     try {
       await cfFetch(
         `/zones/${zoneId}/dns_records/${recordId}`,
         apiToken,
         { method: "DELETE" }
       )
-      results.push({ id: recordId, success: true })
+      return { id: recordId, success: true }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (NOT_FOUND_PATTERN.test(message)) {
@@ -236,8 +380,7 @@ async function deleteDnsRecords(
           recordId,
           error: message,
         })
-        results.push({ id: recordId, success: true })
-        continue
+        return { id: recordId, success: true }
       }
 
       console.error("DNS record delete failed", {
@@ -246,15 +389,13 @@ async function deleteDnsRecords(
         error: message,
       })
 
-      results.push({
+      return {
         id: recordId,
         success: false,
         error: message,
-      })
+      }
     }
-  }
-
-  return results
+  }))
 }
 
 function isProvisionedEmailDnsRecord(record: DnsRecord, domainName: string): boolean {
@@ -281,7 +422,9 @@ async function findProvisionedEmailDnsRecordIds(
 
   const data = await cfFetch<DnsRecord[]>(
     `/zones/${zoneId}/dns_records?name=${encodeURIComponent(normalizedDomainName)}&per_page=100`,
-    apiToken
+    apiToken,
+    {},
+    true
   )
 
   return data.result
@@ -292,6 +435,7 @@ async function findProvisionedEmailDnsRecordIds(
 // ---- Handlers ----
 
 async function handleProvision(body: any, apiToken: string, emailWorkerName?: string): Promise<Response> {
+  const startedAt = Date.now()
   const { zoneId, subdomain, rootDomain } = body
   if (typeof zoneId !== "string" || !zoneId.trim() || typeof rootDomain !== "string") {
     return Response.json({ error: "Missing zoneId, subdomain, or rootDomain" }, { status: 400 })
@@ -315,62 +459,32 @@ async function handleProvision(body: any, apiToken: string, emailWorkerName?: st
   let catchAllSet = false
 
   try {
-    // 1. Create MX records
-    for (const mx of CF_EMAIL_MX_SERVERS) {
-      const data = await cfFetch<{ id: string }>(
-        `/zones/${normalizedZoneId}/dns_records`,
-        apiToken,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            type: "MX",
-            name: fullDomain,
-            content: mx.content,
-            priority: mx.priority,
-            ttl: 3600,
-          }),
-        }
-      )
-      mxRecordIds.push(data.result.id)
-    }
+    // The mailbox service is receive-only, so SPF is unnecessary. Provision
+    // all three MX records in one Cloudflare transaction while the zone-level
+    // routing setup runs alongside it.
+    const [createdMxRecordIds, routingSetup] = await Promise.all([
+      createEmailMxRecords(normalizedZoneId, apiToken, fullDomain),
+      ensureEmailRouting(normalizedZoneId, apiToken, emailWorkerName),
+    ])
+    mxRecordIds.push(...createdMxRecordIds)
+    emailRoutingEnabled = routingSetup.emailRoutingEnabled
+    catchAllSet = routingSetup.catchAllSet
 
-    // 2. Create SPF TXT record
-    const spfData = await cfFetch<{ id: string }>(
-      `/zones/${normalizedZoneId}/dns_records`,
-      apiToken,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          type: "TXT",
-          name: fullDomain,
-          content: CF_EMAIL_SPF_RECORD,
-          ttl: 3600,
-        }),
-      }
-    )
-    txtRecordId = spfData.result.id
-
-    // 3. Enable Email Routing on the zone (idempotent)
-    const enableResult = await enableEmailRouting(normalizedZoneId, apiToken)
-    emailRoutingEnabled = enableResult.success
-    if (!enableResult.success) {
+    if (!emailRoutingEnabled) {
       console.warn("Email Routing enable warning", {
         domain: fullDomain,
         zoneId: normalizedZoneId,
-        error: enableResult.error,
+        error: routingSetup.enableError,
       })
     }
 
-    // 4. Set catch-all rule to route emails to Email Worker
     if (emailWorkerName) {
-      const catchAllResult = await setCatchAllToWorker(normalizedZoneId, apiToken, emailWorkerName)
-      catchAllSet = catchAllResult.success
-      if (!catchAllResult.success) {
+      if (!catchAllSet) {
         console.warn("Catch-all rule warning", {
           domain: fullDomain,
           zoneId: normalizedZoneId,
           emailWorkerName,
-          error: catchAllResult.error,
+          error: routingSetup.catchAllError,
         })
       }
     } else {
@@ -387,6 +501,7 @@ async function handleProvision(body: any, apiToken: string, emailWorkerName?: st
       hasTxtRecord: Boolean(txtRecordId),
       emailRoutingEnabled,
       catchAllSet,
+      durationMs: Date.now() - startedAt,
     })
 
     return Response.json({
@@ -396,9 +511,24 @@ async function handleProvision(body: any, apiToken: string, emailWorkerName?: st
       txtRecordId,
       emailRoutingEnabled,
       catchAllSet,
+      durationMs: Date.now() - startedAt,
     })
   } catch (error) {
-    const provisionedRecordIds = [...mxRecordIds, txtRecordId].filter((id): id is string => Boolean(id))
+    let provisionedRecordIds = [...mxRecordIds, txtRecordId].filter((id): id is string => Boolean(id))
+    try {
+      const discoveredRecordIds = await findProvisionedEmailDnsRecordIds(
+        normalizedZoneId,
+        apiToken,
+        fullDomain
+      )
+      provisionedRecordIds = Array.from(new Set([...provisionedRecordIds, ...discoveredRecordIds]))
+    } catch (discoveryError) {
+      console.warn("Failed to discover DNS records during provision rollback", {
+        domain: fullDomain,
+        zoneId: normalizedZoneId,
+        error: describeError(discoveryError),
+      })
+    }
     const rollbackResults = await deleteDnsRecords(normalizedZoneId, apiToken, provisionedRecordIds)
     const rolledBack = rollbackResults.every((result) => result.success)
 
@@ -412,6 +542,7 @@ async function handleProvision(body: any, apiToken: string, emailWorkerName?: st
       rollbackRecordCount: provisionedRecordIds.length,
       rolledBack,
       rollbackResults,
+      durationMs: Date.now() - startedAt,
       error: describeError(error),
     })
 
@@ -424,6 +555,7 @@ async function handleProvision(body: any, apiToken: string, emailWorkerName?: st
       catchAllSet,
       rolledBack,
       rollbackResults,
+      durationMs: Date.now() - startedAt,
       error: error instanceof Error ? error.message : String(error),
     }, { status: 502 })
   }

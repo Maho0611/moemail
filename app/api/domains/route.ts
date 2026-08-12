@@ -134,7 +134,7 @@ export async function POST(request: Request) {
       )
     }
 
-    // 1. 通过 DNS Worker 创建 MX + SPF 记录
+    // 1. 通过 DNS Worker 批量创建收件所需的 MX 记录
     const dnsWorkerUrl = env.DNS_WORKER_URL
     const dnsWorkerSecret = env.DNS_WORKER_SECRET
     if (!dnsWorkerUrl || !dnsWorkerSecret) {

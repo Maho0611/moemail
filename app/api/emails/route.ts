@@ -14,13 +14,15 @@ export async function GET(request: Request) {
 
   const { searchParams } = new URL(request.url)
   const cursor = searchParams.get('cursor')
+  const address = searchParams.get('address')?.trim().toLowerCase()
   
   const db = createDb()
 
   try {
     const baseConditions = and(
       eq(emails.userId, userId!),
-      gt(emails.expiresAt, new Date())
+      gt(emails.expiresAt, new Date()),
+      address ? eq(sql`LOWER(${emails.address})`, address) : undefined
     )
 
     const totalResult = await db.select({ count: sql<number>`count(*)` })
@@ -73,4 +75,4 @@ export async function GET(request: Request) {
       { status: 500 }
     )
   }
-} 
+}

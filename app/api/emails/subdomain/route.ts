@@ -34,9 +34,9 @@ async function removeDomainFromKv(env: Env, domainName: string) {
  *
  * 流程：
  * 1. 生成随机子域名前缀（如 "k3x9"）
- * 2. 调用 Cloudflare DNS API 创建该子域名的 MX + SPF 记录
- * 3. 将新域名加入 KV 的 EMAIL_DOMAINS
- * 4. 在 D1 中创建 domain 记录
+ * 2. 调用 Cloudflare DNS Batch API 创建该子域名的 MX 记录
+ * 3. 在 D1 中创建 domain 记录
+ * 4. 手动保留的域名加入 KV 的 EMAIL_DOMAINS
  * 5. 在 D1 中创建 email 记录
  * 6. 返回完整的邮箱地址
  *
@@ -104,8 +104,13 @@ export async function POST(request: Request) {
       )
     }
 
+    // The two independent KV reads run together on the latency-sensitive path.
+    const [domainString, zonesJson] = await Promise.all([
+      env.SITE_CONFIG.get("EMAIL_DOMAINS"),
+      env.SITE_CONFIG.get("EMAIL_DOMAIN_ZONES"),
+    ])
+
     // 验证 domain 是否在 EMAIL_DOMAINS 列表中
-    const domainString = await env.SITE_CONFIG.get("EMAIL_DOMAINS")
     const allowedDomains = domainString
       ? domainString.split(",").map((domain) => normalizeDomainName(domain)).filter(Boolean)
       : []
@@ -117,7 +122,6 @@ export async function POST(request: Request) {
     }
 
     // 从 KV 读取预存的 Zone ID
-    const zonesJson = await env.SITE_CONFIG.get("EMAIL_DOMAIN_ZONES")
     const zones: Record<string, string> = zonesJson ? JSON.parse(zonesJson) : {}
     const normalizedZones = Object.fromEntries(
       Object.entries(zones).map(([domain, zoneId]) => [normalizeDomainName(domain), zoneId])
@@ -146,10 +150,18 @@ export async function POST(request: Request) {
 
     const fullDomain = buildFullDomain(normalizedSubdomainPrefix, rootDomain)
 
-    // 检查子域名是否已存在
-    const existingDomain = await db.query.domains.findFirst({
-      where: eq(domains.name, fullDomain),
-    })
+    const emailName = body.name || nanoid(8)
+    const address = `${emailName}@${fullDomain}`
+
+    // These uniqueness checks are independent and can share one D1 round trip window.
+    const [existingDomain, existingEmail] = await Promise.all([
+      db.query.domains.findFirst({
+        where: eq(domains.name, fullDomain),
+      }),
+      db.query.emails.findFirst({
+        where: eq(sql`LOWER(${emails.address})`, address.toLowerCase()),
+      }),
+    ])
 
     if (existingDomain) {
       return NextResponse.json(
@@ -158,14 +170,7 @@ export async function POST(request: Request) {
       )
     }
 
-    const emailName = body.name || nanoid(8)
-    const address = `${emailName}@${fullDomain}`
-
     // 确认邮箱地址未被占用，再创建 DNS 和域名记录，避免冲突时留下孤立子域名。
-    const existingEmail = await db.query.emails.findFirst({
-      where: eq(sql`LOWER(${emails.address})`, address.toLowerCase()),
-    })
-
     if (existingEmail) {
       if (existingEmail.expiresAt < new Date()) {
         await db.delete(emails).where(eq(emails.id, existingEmail.id))
@@ -177,7 +182,7 @@ export async function POST(request: Request) {
       }
     }
 
-    // 1. 通过 DNS Worker 创建 MX + SPF 记录
+    // 1. 通过 DNS Worker 批量创建收件所需的 MX 记录
     const dnsWorkerUrl = env.DNS_WORKER_URL
     const dnsWorkerSecret = env.DNS_WORKER_SECRET
     if (!dnsWorkerUrl || !dnsWorkerSecret) {
@@ -246,15 +251,18 @@ export async function POST(request: Request) {
     createdDomainId = newDomain.id
 
 
-    // 3. 更新 KV 中的 EMAIL_DOMAINS，追加子域名
-    const currentDomains = await env.SITE_CONFIG.get("EMAIL_DOMAINS")
-    const domainList = currentDomains
-      ? currentDomains.split(",").map((domain) => normalizeDomainName(domain)).filter(Boolean)
-      : []
-    if (!domainList.includes(fullDomain)) {
-      domainList.push(fullDomain)
-      domainAddedToKv = true
-      await env.SITE_CONFIG.put("EMAIL_DOMAINS", domainList.join(","))
+    // Auto domains are resolved from D1 and should not churn the shared KV list.
+    // Only manually retained domains need to be exposed as configured choices.
+    if (cleanupPolicy === DOMAIN_CLEANUP_POLICIES.MANUAL) {
+      const currentDomains = await env.SITE_CONFIG.get("EMAIL_DOMAINS")
+      const domainList = currentDomains
+        ? currentDomains.split(",").map((domain) => normalizeDomainName(domain)).filter(Boolean)
+        : []
+      if (!domainList.includes(fullDomain)) {
+        domainList.push(fullDomain)
+        domainAddedToKv = true
+        await env.SITE_CONFIG.put("EMAIL_DOMAINS", domainList.join(","))
+      }
     }
 
     const [newEmail] = await db

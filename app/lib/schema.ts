@@ -160,7 +160,7 @@ export const domains = sqliteTable('domain', {
   rootDomain: text('root_domain').notNull(),          // e.g. example.com
   zoneId: text('zone_id').notNull(),                  // CF Zone ID
   mxRecordIds: text('mx_record_ids'),                 // JSON array of CF DNS record IDs
-  txtRecordId: text('txt_record_id'),                 // CF DNS record ID for SPF TXT
+  txtRecordId: text('txt_record_id'),                 // Legacy SPF TXT record ID, kept for cleanup compatibility
   status: text('status').notNull().default('active'),  // provisioning / active / cleanup_pending / cleanup_failed
   cleanupPolicy: text('cleanup_policy')
     .$type<DomainCleanupPolicy>()

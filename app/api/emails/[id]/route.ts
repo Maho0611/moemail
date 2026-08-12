@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server"
 import { createDb } from "@/lib/db"
-import { emails, messages } from "@/lib/schema"
+import { domains, emails, messages } from "@/lib/schema"
 import { eq, and, lt, or, sql, ne, isNull } from "drizzle-orm"
 import { encodeCursor, decodeCursor } from "@/lib/cursor"
 import { getUserId } from "@/lib/apiKey"
 import { checkBasicSendPermission } from "@/lib/send-permissions"
+import { DOMAIN_CLEANUP_POLICIES } from "@/lib/domain-cleanup"
 
 export const runtime = "edge"
 
@@ -26,8 +27,8 @@ export async function DELETE(
 
     if (!email) {
       return NextResponse.json(
-        { error: "邮箱不存在或无权限删除" },
-        { status: 403 }
+        { error: "邮箱不存在" },
+        { status: 404 }
       )
     }
     await db.delete(messages)
@@ -35,6 +36,39 @@ export async function DELETE(
 
     await db.delete(emails)
       .where(eq(emails.id, id))
+
+    // Generated subdomain mailboxes are single-use. Once the last mailbox is
+    // deleted, let the cleanup worker reclaim its MX records on the next run.
+    const separatorIndex = email.address.lastIndexOf("@")
+    const domainName = separatorIndex >= 0
+      ? email.address.slice(separatorIndex + 1).trim().toLowerCase()
+      : ""
+    if (domainName) {
+      try {
+        const remainingOnDomain = await db.query.emails.findFirst({
+          where: eq(
+            sql`LOWER(SUBSTR(${emails.address}, INSTR(${emails.address}, '@') + 1))`,
+            domainName
+          ),
+          columns: { id: true },
+        })
+
+        if (!remainingOnDomain) {
+          await db.update(domains)
+            .set({ cleanupAfter: new Date() })
+            .where(and(
+              eq(domains.name, domainName),
+              eq(domains.cleanupPolicy, DOMAIN_CLEANUP_POLICIES.AUTO),
+              eq(domains.status, "active")
+            ))
+        }
+      } catch (cleanupError) {
+        console.warn("Failed to schedule deleted mailbox domain cleanup", {
+          domain: domainName,
+          error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+        })
+      }
+    }
 
     return NextResponse.json({ success: true })
   } catch (error) {
@@ -44,7 +78,7 @@ export async function DELETE(
       { status: 500 }
     )
   }
-} 
+}
 
 const PAGE_SIZE = 20
 
@@ -159,4 +193,4 @@ export async function GET(
       { status: 500 }
     )
   }
-} 
+}

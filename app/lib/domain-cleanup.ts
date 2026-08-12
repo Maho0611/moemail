@@ -6,7 +6,7 @@ export const DOMAIN_CLEANUP_POLICIES = {
 export type DomainCleanupPolicy =
   typeof DOMAIN_CLEANUP_POLICIES[keyof typeof DOMAIN_CLEANUP_POLICIES]
 
-export const AUTO_DOMAIN_CLEANUP_GRACE_MS = 30 * 60 * 1000
+export const AUTO_DOMAIN_CLEANUP_GRACE_MS = 5 * 60 * 1000
 
 export function isDomainCleanupPolicy(value: unknown): value is DomainCleanupPolicy {
   return value === DOMAIN_CLEANUP_POLICIES.MANUAL || value === DOMAIN_CLEANUP_POLICIES.AUTO
