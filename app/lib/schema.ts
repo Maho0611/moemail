@@ -167,6 +167,10 @@ export const domains = sqliteTable('domain', {
     .notNull()
     .default('manual'),
   cleanupAfter: integer('cleanup_after', { mode: 'timestamp_ms' }),
+  cleanupAttempts: integer('cleanup_attempts').notNull().default(0),
+  cleanupNextAttemptAt: integer('cleanup_next_attempt_at', { mode: 'timestamp_ms' }),
+  cleanupStartedAt: integer('cleanup_started_at', { mode: 'timestamp_ms' }),
+  cleanupLastError: text('cleanup_last_error'),
   lastUsedAt: integer('last_used_at', { mode: 'timestamp_ms' }),
   createdAt: integer('created_at', { mode: 'timestamp_ms' })
     .notNull()
@@ -176,6 +180,16 @@ export const domains = sqliteTable('domain', {
   statusIdx: index('domain_status_idx').on(table.status),
   cleanupPolicyIdx: index('domain_cleanup_policy_idx').on(table.cleanupPolicy),
   cleanupAfterIdx: index('domain_cleanup_after_idx').on(table.cleanupAfter),
+  cleanupQueueIdx: index('domain_cleanup_queue_idx').on(
+    table.cleanupPolicy,
+    table.status,
+    table.cleanupAfter
+  ),
+  cleanupRetryIdx: index('domain_cleanup_retry_idx').on(
+    table.cleanupPolicy,
+    table.status,
+    table.cleanupNextAttemptAt
+  ),
   createdByIdx: index('domain_created_by_idx').on(table.createdBy),
 }));
 

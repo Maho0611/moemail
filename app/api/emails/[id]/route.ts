@@ -55,7 +55,13 @@ export async function DELETE(
 
         if (!remainingOnDomain) {
           await db.update(domains)
-            .set({ cleanupAfter: new Date() })
+            .set({
+              cleanupAfter: new Date(),
+              cleanupAttempts: 0,
+              cleanupNextAttemptAt: null,
+              cleanupStartedAt: null,
+              cleanupLastError: null,
+            })
             .where(and(
               eq(domains.name, domainName),
               eq(domains.cleanupPolicy, DOMAIN_CLEANUP_POLICIES.AUTO),

@@ -148,6 +148,13 @@
       "when": 1779433019948,
       "tag": "0020_add_domain_cleanup_fields",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1786557921113,
+      "tag": "0021_resilient_domain_cleanup",
+      "breakpoints": true
     }
   ]
 }
